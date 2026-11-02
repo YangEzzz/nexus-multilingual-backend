@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const DefaultAIRelayBaseURL = "https://43.172.5.210:3000/v1"
+const DefaultAIRelayBaseURL = "https://apilink-test.olinkdata.com/v1"
 
 type AIRelayService struct {
 	baseURL string

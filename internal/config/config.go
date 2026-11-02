@@ -60,7 +60,7 @@ func LoadConfig() Config {
 		DBPort:             getEnv("DB_PORT", "5432"),
 		JWTSecret:          getEnv("JWT_SECRET", "my-super-secret-choice-matrix-key"),
 		AIKeyEncryptionKey: getEnv("AI_KEY_ENCRYPTION_KEY", ""),
-		AIRelayBaseURL:     getEnv("AI_RELAY_BASE_URL", "https://43.172.5.210:3000/v1"),
+		AIRelayBaseURL:     getEnv("AI_RELAY_BASE_URL", "https://apilink-test.olinkdata.com/v1"),
 		AutoMigrate:        getEnv("AUTO_MIGRATE", "false") == "true",
 		AllowedOrigins:     allowedOrigins,
 		FrontendURL:        getEnv("FRONTEND_URL", "http://localhost:5173"),
