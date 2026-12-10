@@ -208,12 +208,14 @@ func (s *Service) transaction(c *gin.Context, state string) (*LoginTransaction, 
 
 type Identity struct {
 	User struct {
-		ID     string `json:"id"`
-		Name   string `json:"name"`
-		Avatar string `json:"avatar"`
+		ID          string                 `json:"id"`
+		Name        string                 `json:"name"`
+		Avatar      string                 `json:"avatar"`
+		Departments []DepartmentMembership `json:"departments"`
 	} `json:"user"`
-	ProjectID string `json:"project_id_string"`
-	Role      string `json:"role_in_project"`
+	ProjectID    string        `json:"project_id_string"`
+	Role         string        `json:"role_in_project"`
+	Organization *Organization `json:"organization"`
 }
 
 var ErrDenied = errors.New("identity denied")
@@ -244,7 +246,7 @@ func (s *Service) remote(ctx context.Context, path string, data any) (*Identity,
 		Code int      `json:"code"`
 		Data Identity `json:"data"`
 	}
-	if err = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&result); err != nil {
+	if err = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&result); err != nil {
 		return nil, err
 	}
 	if result.Code != 200 || result.Data.User.ID == "" || result.Data.ProjectID != s.Cfg.HeliosProjectID || !s.allowedRole(result.Data.Role) {
@@ -406,6 +408,7 @@ func (s *Service) AuthMiddleware() gin.HandlerFunc {
 				c.AbortWithStatusJSON(503, gin.H{"code": 503, "message": "暂时无法校验访问权限，请稍后重试"})
 				return
 			}
+			c.Set("heliosIdentity", info)
 			err = s.DB.Transaction(func(tx *gorm.DB) error {
 				if _, err := syncUser(tx, info); err != nil {
 					return err
@@ -418,6 +421,7 @@ func (s *Service) AuthMiddleware() gin.HandlerFunc {
 			}
 		}
 		c.Set("userID", sess.UserID)
+		c.Set("externalUserID", sess.ExternalID)
 		c.Next()
 	}
 }

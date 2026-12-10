@@ -24,7 +24,8 @@ func RegisterRoutes(r *gin.Engine, db *gorm.DB, cfg config.Config) {
 	aiRelayService, aiRelayErr := services.NewAIRelayService(cfg.AIKeyEncryptionKey, cfg.JWTSecret, cfg.AIRelayBaseURL)
 
 	// Handlers
-	authHandler := handlers.NewAuthHandler(userRepo)
+	authService := sso.New(db, cfg)
+	authHandler := handlers.NewAuthHandler(userRepo, authService)
 	i18nProjectHandler := handlers.NewI18nProjectHandler(i18nProjectRepo, termRepo)
 	termHandler := handlers.NewTermHandler(termRepo)
 	localeReleaseHandler := handlers.NewLocaleReleaseHandler(localeReleaseRepo)
@@ -45,12 +46,12 @@ func RegisterRoutes(r *gin.Engine, db *gorm.DB, cfg config.Config) {
 		// Public Routes (Auth)
 		auth := api.Group("/auth")
 		{
-			sso.New(db, cfg).Register(auth)
+			authService.Register(auth)
 		}
 
 		// Protected Routes
 		protected := api.Group("/")
-		protected.Use(sso.New(db, cfg).AuthMiddleware())
+		protected.Use(authService.AuthMiddleware())
 		{
 			protected.GET("/auth/me", authHandler.GetCurrentUser)
 			if aiSettingsHandler != nil {
