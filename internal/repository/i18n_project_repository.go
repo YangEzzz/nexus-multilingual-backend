@@ -34,8 +34,8 @@ func (r *I18nProjectRepository) Create(project *models.I18nProject) error {
 	return r.db.Create(project).Error
 }
 
-func (r *I18nProjectRepository) Update(project *models.I18nProject) error {
-	return r.db.Save(project).Error
+func (r *I18nProjectRepository) Update(project *models.I18nProject, fields []string) error {
+	return r.db.Model(project).Select(fields).Updates(project).Error
 }
 
 func (r *I18nProjectRepository) Delete(id uint) error {

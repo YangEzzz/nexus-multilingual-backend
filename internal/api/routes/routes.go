@@ -54,6 +54,9 @@ func RegisterRoutes(r *gin.Engine, db *gorm.DB, cfg config.Config) {
 		protected.Use(authService.AuthMiddleware())
 		{
 			protected.GET("/auth/me", authHandler.GetCurrentUser)
+			prompts := handlers.PromptHandler{DB: db}
+			protected.GET("/ai/prompt", prompts.Get)
+			protected.POST("/ai/prompt", middleware.AdminMiddleware(db), prompts.Save)
 			if aiSettingsHandler != nil {
 				protected.GET("/ai/settings", aiSettingsHandler.Settings)
 				protected.POST("/ai/settings", aiSettingsHandler.Save)
@@ -88,7 +91,7 @@ func RegisterRoutes(r *gin.Engine, db *gorm.DB, cfg config.Config) {
 				projects.GET("/:id", i18nProjectHandler.Get)
 				projects.GET("/:id/dashboard", i18nProjectHandler.Dashboard)
 				projects.POST("", i18nProjectHandler.Create)
-				projects.POST("/:id/update", i18nProjectHandler.Update)
+				projects.POST("/:id/update", middleware.ProjectEditorMiddleware(db), i18nProjectHandler.Update)
 				projects.POST("/:id/delete", i18nProjectHandler.Delete)
 
 				// Term routes for a specific project

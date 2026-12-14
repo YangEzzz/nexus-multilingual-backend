@@ -70,12 +70,12 @@ func (h *I18nProjectHandler) Dashboard(c *gin.Context) {
 		"code":    200,
 		"message": "ok",
 		"data": gin.H{
-			"project":   project,
-			"stats":     dashboard.Stats,
-			"languages": dashboard.Languages,
-			"recent_logs": dashboard.RecentLogs,
-			"activity_trend": dashboard.ActivityTrend,
-			"focus":     dashboard.Focus,
+			"project":          project,
+			"stats":            dashboard.Stats,
+			"languages":        dashboard.Languages,
+			"recent_logs":      dashboard.RecentLogs,
+			"activity_trend":   dashboard.ActivityTrend,
+			"focus":            dashboard.Focus,
 			"last_activity_at": dashboard.LastActivityAt,
 		},
 	})
@@ -124,22 +124,32 @@ func (h *I18nProjectHandler) Update(c *gin.Context) {
 	}
 
 	var req struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		AiPrompt    string `json:"ai_prompt"`
+		Name        string  `json:"name"`
+		Description *string `json:"description"`
+		AiPrompt    *string `json:"ai_prompt"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "参数错误"})
 		return
 	}
-
+	fields := make([]string, 0, 3)
 	if req.Name != "" {
 		project.Name = req.Name
+		fields = append(fields, "Name")
 	}
-	project.Description = req.Description
-	project.AiPrompt = req.AiPrompt
-
-	if err := h.repo.Update(project); err != nil {
+	if req.Description != nil {
+		project.Description = *req.Description
+		fields = append(fields, "Description")
+	}
+	if req.AiPrompt != nil {
+		project.AiPrompt = *req.AiPrompt
+		fields = append(fields, "AiPrompt")
+	}
+	if len(fields) == 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "没有可更新的项目字段"})
+		return
+	}
+	if err := h.repo.Update(project, fields); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "保存项目配置失败: " + err.Error()})
 		return
 	}

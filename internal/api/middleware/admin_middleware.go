@@ -11,23 +11,32 @@ import (
 
 // AdminMiddleware protects global configuration mutations.
 func AdminMiddleware(db *gorm.DB) gin.HandlerFunc {
+	return configurationRole(db, false)
+}
+
+// ProjectEditorMiddleware also permits product managers to edit project settings.
+func ProjectEditorMiddleware(db *gorm.DB) gin.HandlerFunc {
+	return configurationRole(db, true)
+}
+
+func configurationRole(db *gorm.DB, allowProduct bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userIDValue, exists := c.Get("userID")
 		userID, ok := userIDValue.(uint)
 		if !exists || !ok {
-			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "无权管理全局配置"})
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "无权修改此配置"})
 			c.Abort()
 			return
 		}
 
 		var user models.User
 		if err := db.First(&user, userID).Error; err != nil {
-			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "无权管理全局配置"})
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "无权修改此配置"})
 			c.Abort()
 			return
 		}
-		if user.Role != "admin" && user.Role != "owner" {
-			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "仅管理员可以管理全局配置"})
+		if user.Role != "admin" && user.Role != "owner" && !(allowProduct && user.Role == "productor") {
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "message": "当前角色无权修改此配置"})
 			c.Abort()
 			return
 		}
