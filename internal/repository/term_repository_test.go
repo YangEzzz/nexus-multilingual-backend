@@ -1,7 +1,11 @@
 package repository
 
 import (
+	"strings"
 	"testing"
+
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 
 	"choice-matrix-backend/internal/models"
 )
@@ -124,5 +128,35 @@ func TestEvaluateBulkPublishRequiresReviewAndValidPlaceholders(t *testing.T) {
 	}
 	if result.SkipReasons["status_not_allowed"] != 1 || result.SkipReasons["placeholder_mismatch"] != 1 {
 		t.Fatalf("unexpected publish skip reasons: %+v", result.SkipReasons)
+	}
+}
+
+func TestTermSearchScope(t *testing.T) {
+	db, err := gorm.Open(postgres.Open("host=localhost"), &gorm.Config{DryRun: true, DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scope                           string
+		metadata, translation, specific bool
+	}{
+		{"", true, false, false},
+		{"key", true, false, false},
+		{"all", true, true, false},
+		{"lang:de", false, true, true},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			statement := termListBaseQuery(db, 7, TermListFilter{Search: "Hallo", SearchIn: tc.scope, Module: "account"}).Find(&[]models.Term{}).Statement
+			sql := statement.SQL.String()
+			if strings.Contains(sql, "LOWER(terms.key)") != tc.metadata || strings.Contains(sql, "LOWER(t.content)") != tc.translation || strings.Contains(sql, "t.language_code =") != tc.specific || !strings.Contains(sql, "terms.project_id =") || !strings.Contains(sql, "terms.module =") {
+				t.Fatal(sql)
+			}
+			if tc.specific && statement.Vars[2] != "de" {
+				t.Fatalf("language not bound: %v", statement.Vars)
+			}
+			if tc.scope == "all" && !strings.Contains(sql, "AND (LOWER(terms.key)") {
+				t.Fatalf("search must stay within the project: %s", sql)
+			}
+		})
 	}
 }

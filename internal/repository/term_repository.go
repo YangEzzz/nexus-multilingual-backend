@@ -24,6 +24,7 @@ type TermListFilter struct {
 	Page          int    `json:"page,omitempty"`
 	PageSize      int    `json:"page_size,omitempty"`
 	Search        string `json:"search,omitempty"`
+	SearchIn      string `json:"search_in,omitempty"`
 	ChineseSearch string `json:"chinese_search,omitempty"`
 	EnglishSearch string `json:"english_search,omitempty"`
 	Module        string `json:"module,omitempty"`
@@ -103,7 +104,17 @@ func termListBaseQuery(db *gorm.DB, projectID uint, filter TermListFilter) *gorm
 	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		pattern := "%" + strings.ToLower(search) + "%"
-		query = query.Where("LOWER(terms.key) LIKE ? OR LOWER(terms.module) LIKE ?", pattern, pattern)
+		const metadata = "LOWER(terms.key) LIKE ? OR LOWER(terms.module) LIKE ?"
+		const translation = `EXISTS (SELECT 1 FROM translations t WHERE t.term_id = terms.id AND LOWER(t.content) LIKE ?`
+		switch {
+		case filter.SearchIn == "all":
+			query = query.Where(metadata+" OR "+translation+")", pattern, pattern, pattern)
+		case strings.HasPrefix(filter.SearchIn, "lang:"):
+			query = query.Where(translation+" AND t.language_code = ?)", pattern, strings.TrimPrefix(filter.SearchIn, "lang:"))
+		default:
+			// Preserve the original key/module search for existing clients.
+			query = query.Where(metadata, pattern, pattern)
+		}
 	}
 	if search := strings.TrimSpace(filter.ChineseSearch); search != "" {
 		pattern := "%" + strings.ToLower(search) + "%"
@@ -213,7 +224,7 @@ func (r *TermRepository) ListByProjectPage(projectID uint, filter TermListFilter
 	if err := termListBaseQuery(r.db, projectID, filter).
 		Preload("Translations").
 		Preload("HistoryLogs", func(db *gorm.DB) *gorm.DB { return db.Order("created_at DESC") }).
-		Order("terms.created_at DESC").
+		Order("terms.created_at DESC, terms.id DESC").
 		Offset((filter.Page - 1) * filter.PageSize).
 		Limit(filter.PageSize).
 		Find(&items).Error; err != nil {

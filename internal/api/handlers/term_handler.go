@@ -118,6 +118,7 @@ func (h *TermHandler) List(c *gin.Context) {
 		Page:          page,
 		PageSize:      pageSize,
 		Search:        c.Query("search"),
+		SearchIn:      c.Query("search_in"),
 		ChineseSearch: c.Query("chinese_search"),
 		EnglishSearch: c.Query("english_search"),
 		Module:        c.Query("module"),
