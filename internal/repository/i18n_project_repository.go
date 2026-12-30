@@ -31,7 +31,12 @@ func (r *I18nProjectRepository) FindByID(id uint) (*models.I18nProject, error) {
 }
 
 func (r *I18nProjectRepository) Create(project *models.I18nProject) error {
-	return r.db.Create(project).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(project).Error; err != nil {
+			return err
+		}
+		return tx.Create(&models.ProjectPlatform{ProjectID: project.ID, Name: "默认端", Code: "default", Enabled: true, IsDefault: true}).Error
+	})
 }
 
 func (r *I18nProjectRepository) Update(project *models.I18nProject, fields []string) error {

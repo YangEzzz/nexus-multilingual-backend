@@ -26,7 +26,7 @@ func (h *LocaleReleaseHandler) Latest(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "无效的项目 ID"})
 		return
 	}
-	release, err := h.repo.Latest(uint(projectID))
+	release, err := h.repo.Latest(uint(projectID), platform(c))
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusOK, gin.H{"code": 200, "data": nil})
 		return
@@ -45,7 +45,7 @@ func (h *LocaleReleaseHandler) Publish(c *gin.Context) {
 		return
 	}
 	userID := c.MustGet("userID").(uint)
-	release, err := h.repo.Publish(uint(projectID), userID)
+	release, err := h.repo.Publish(uint(projectID), userID, platform(c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "发布语言文件失败: " + err.Error()})
 		return
@@ -61,7 +61,7 @@ func (h *LocaleReleaseHandler) PublicFile(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	file, err := h.repo.PublicFile(projectCode, languageCode)
+	file, err := h.repo.PublicFile(projectCode, languageCode, platform(c))
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.Status(http.StatusNotFound)
 		return

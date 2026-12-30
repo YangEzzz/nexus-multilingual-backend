@@ -1,6 +1,7 @@
 package database
 
 import (
+	"choice-matrix-backend/migrations"
 	"log"
 	"net"
 	"net/url"
@@ -39,20 +40,25 @@ func ConnectDB(cfg config.Config) {
 
 	// Auto-migrate models if configured
 	if cfg.AutoMigrate {
-		err = DB.AutoMigrate(
-			&models.User{},
-			&models.I18nProject{},
-			&models.AvailableLanguage{},
-			&models.Language{},
-			&models.Term{},
-			&models.Translation{},
-			&models.HistoryLog{},
-			&models.ProjectHistoryLog{},
-			&models.AICredential{},
-			&models.LocaleRelease{},
-			&models.LocaleReleaseFile{},
-			&sso.LoginTransaction{}, &sso.Session{},
-		)
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(
+				&models.User{},
+				&models.I18nProject{},
+				&models.AvailableLanguage{},
+				&models.Language{},
+				&models.Term{},
+				&models.Translation{},
+				&models.HistoryLog{},
+				&models.ProjectHistoryLog{},
+				&models.AICredential{},
+				&models.LocaleRelease{},
+				&models.LocaleReleaseFile{},
+				&sso.LoginTransaction{}, &sso.Session{},
+			); err != nil {
+				return err
+			}
+			return tx.Exec(migrations.Platforms).Error
+		})
 		if err != nil {
 			log.Fatalf("Failed to migrate database: %v", err)
 		}

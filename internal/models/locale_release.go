@@ -8,8 +8,9 @@ type LocaleData map[string]map[string]map[string]string
 
 type LocaleRelease struct {
 	ID          uint                `gorm:"primaryKey" json:"id"`
-	ProjectID   uint                `gorm:"not null;uniqueIndex:idx_locale_release_version" json:"project_id"`
-	Version     int                 `gorm:"not null;uniqueIndex:idx_locale_release_version" json:"version"`
+	ProjectID   uint                `gorm:"not null" json:"project_id"`
+	PlatformID  uint                `json:"platform_id"`
+	Version     int                 `gorm:"not null" json:"version"`
 	Data        LocaleData          `gorm:"type:jsonb;serializer:json;not null" json:"-"`
 	PublishedBy uint                `gorm:"not null" json:"published_by"`
 	CreatedAt   time.Time           `json:"created_at"`

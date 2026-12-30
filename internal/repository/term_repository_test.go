@@ -148,13 +148,13 @@ func TestTermSearchScope(t *testing.T) {
 		t.Run(tc.scope, func(t *testing.T) {
 			statement := termListBaseQuery(db, 7, TermListFilter{Search: "Hallo", SearchIn: tc.scope, Module: "account"}).Find(&[]models.Term{}).Statement
 			sql := statement.SQL.String()
-			if strings.Contains(sql, "LOWER(terms.key)") != tc.metadata || strings.Contains(sql, "LOWER(t.content)") != tc.translation || strings.Contains(sql, "t.language_code =") != tc.specific || !strings.Contains(sql, "terms.project_id =") || !strings.Contains(sql, "terms.module =") {
+			if strings.Contains(sql, "LOWER(term_platforms.key)") != tc.metadata || strings.Contains(sql, "LOWER(t.content)") != tc.translation || strings.Contains(sql, "t.language_code =") != tc.specific || !strings.Contains(sql, "terms.project_id =") || !strings.Contains(sql, "term_platforms.module =") {
 				t.Fatal(sql)
 			}
 			if tc.specific && statement.Vars[2] != "de" {
 				t.Fatalf("language not bound: %v", statement.Vars)
 			}
-			if tc.scope == "all" && !strings.Contains(sql, "AND (LOWER(terms.key)") {
+			if tc.scope == "all" && !strings.Contains(sql, "AND (LOWER(term_platforms.key)") {
 				t.Fatalf("search must stay within the project: %s", sql)
 			}
 		})

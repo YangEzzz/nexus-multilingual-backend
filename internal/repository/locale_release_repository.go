@@ -72,13 +72,17 @@ func renderLocaleJSON(modules map[string]map[string]string) (string, error) {
 	return string(content), err
 }
 
-func (r *LocaleReleaseRepository) Latest(projectID uint) (*models.LocaleRelease, error) {
+func (r *LocaleReleaseRepository) Latest(projectID, id uint) (*models.LocaleRelease, error) {
 	var release models.LocaleRelease
-	err := r.db.Where("project_id = ?", projectID).Order("version DESC").Preload("Files").First(&release).Error
+	p, err := target(r.db, projectID, id)
+	if err != nil {
+		return nil, err
+	}
+	err = r.db.Where("project_id = ? AND platform_id=?", projectID, p.ID).Order("version DESC").Preload("Files").First(&release).Error
 	return &release, err
 }
 
-func (r *LocaleReleaseRepository) Publish(projectID, userID uint) (*models.LocaleRelease, error) {
+func (r *LocaleReleaseRepository) Publish(projectID, userID, id uint) (*models.LocaleRelease, error) {
 	var release models.LocaleRelease
 	err := r.db.Transaction(func(tx *gorm.DB) error {
 		// Serialize concurrent publishes of the same project.
@@ -87,7 +91,14 @@ func (r *LocaleReleaseRepository) Publish(projectID, userID uint) (*models.Local
 			return err
 		}
 		var previous models.LocaleRelease
-		err := tx.Where("project_id = ?", projectID).Order("version DESC").First(&previous).Error
+		p, err := target(tx, projectID, id)
+		if err != nil {
+			return err
+		}
+		if !p.Enabled {
+			return fmt.Errorf("端已停用")
+		}
+		err = tx.Where("project_id = ? AND platform_id=?", projectID, p.ID).Order("version DESC").First(&previous).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
@@ -111,13 +122,36 @@ func (r *LocaleReleaseRepository) Publish(projectID, userID uint) (*models.Local
 			allowed[language] = true
 		}
 		var terms []models.Term
-		if err := tx.Where("project_id = ? AND status = ?", projectID, models.TermStatusPublished).
+		if err := tx.Where("project_id=? AND id IN (SELECT term_id FROM term_platforms WHERE platform_id=? AND key<>'')", projectID, p.ID).
 			Preload("Translations").Order("id ASC").Find(&terms).Error; err != nil {
 			return err
 		}
-		mergePublishedTerms(data, terms, allowed)
+		if err := hydrate(tx, terms, p.ID); err != nil {
+			return err
+		}
+		live := map[[2]string]bool{}
+		published := []models.Term{}
+		for _, t := range terms {
+			live[[2]string{t.Module, t.Key}] = true
+			if t.Status == models.TermStatusPublished {
+				published = append(published, t)
+			}
+		}
+		for _, modules := range data {
+			for module, keys := range modules {
+				for key := range keys {
+					if !live[[2]string{module, key}] {
+						delete(keys, key)
+					}
+				}
+				if len(keys) == 0 {
+					delete(modules, module)
+				}
+			}
+		}
+		mergePublishedTerms(data, published, allowed)
 		release = models.LocaleRelease{
-			ProjectID: projectID, Version: previous.Version + 1,
+			ProjectID: projectID, PlatformID: p.ID, Version: previous.Version + 1,
 			Data: data, PublishedBy: userID,
 		}
 		if err := tx.Create(&release).Error; err != nil {
@@ -141,19 +175,24 @@ func (r *LocaleReleaseRepository) Publish(projectID, userID uint) (*models.Local
 		return tx.Create(&models.ProjectHistoryLog{
 			ProjectID: projectID,
 			UserID:    userID,
-			Action:    fmt.Sprintf("发布了线上语言文件 v%d", release.Version),
-			ItemCount: len(terms),
+			Action:    fmt.Sprintf("发布了 %s 线上语言文件 v%d", p.Name, release.Version),
+			ItemCount: len(published),
 		}).Error
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	return &release, err
 }
 
-func (r *LocaleReleaseRepository) PublicFile(projectCode, languageCode string) (*models.LocaleReleaseFile, error) {
+func (r *LocaleReleaseRepository) PublicFile(projectCode, languageCode string, id uint) (*models.LocaleReleaseFile, error) {
 	var file models.LocaleReleaseFile
-	err := r.db.Model(&models.LocaleReleaseFile{}).
-		Joins("JOIN locale_releases ON locale_releases.id = locale_release_files.release_id").
-		Joins("JOIN i18n_projects ON i18n_projects.id = locale_releases.project_id").
+	q := r.db.Model(&models.LocaleReleaseFile{}).Joins("JOIN locale_releases lr ON lr.id=locale_release_files.release_id JOIN project_platforms p ON p.id=lr.platform_id AND p.project_id=lr.project_id")
+	if id == 0 {
+		q = q.Where("p.is_default")
+	} else {
+		q = q.Where("p.id=?", id)
+	}
+	err := q.
+		Joins("JOIN i18n_projects ON i18n_projects.id = lr.project_id").
 		Where("i18n_projects.code = ? AND locale_release_files.language_code = ?", projectCode, languageCode).
-		Order("locale_releases.version DESC").First(&file).Error
+		Order("lr.version DESC").First(&file).Error
 	return &file, err
 }

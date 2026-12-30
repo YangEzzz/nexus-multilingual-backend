@@ -115,7 +115,7 @@ func (h *TermHandler) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	result, err := h.repo.ListByProjectPage(uint(projectID), repository.TermListFilter{
-		Page:          page,
+		Page: page, PlatformID: platform(c), MissingKey: c.Query("missing_key") == "true",
 		PageSize:      pageSize,
 		Search:        c.Query("search"),
 		SearchIn:      c.Query("search_in"),
@@ -159,11 +159,12 @@ func (h *TermHandler) Create(c *gin.Context) {
 	}
 
 	var req struct {
-		Module       string            `json:"module"`
-		Key          string            `json:"key" binding:"required"`
-		Description  string            `json:"description"`
-		Status       models.TermStatus `json:"status"`
-		Translations map[string]string `json:"translations"`
+		Module       string                `json:"module"`
+		Key          string                `json:"key"`
+		Platforms    []models.TermPlatform `json:"platforms"`
+		Description  string                `json:"description"`
+		Status       models.TermStatus     `json:"status"`
+		Translations map[string]string     `json:"translations"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -180,11 +181,12 @@ func (h *TermHandler) Create(c *gin.Context) {
 		Key:         req.Key,
 		Description: req.Description,
 		Status:      models.TermStatusDraft,
+		Platforms:   req.Platforms,
 	}
 
 	// New terms always start as draft; status advances automatically when translations are saved
 	// (pending = some translations missing, review = all filled, published = manually triggered)
-	if req.Status != "" {
+	if req.Status == models.TermStatusPending {
 		term.Status = req.Status
 	}
 	// If translations are provided at create time, set to pending
@@ -215,7 +217,7 @@ func (h *TermHandler) Create(c *gin.Context) {
 		Action: "创建了词条",
 	})
 
-	if err := h.repo.Create(term); err != nil {
+	if err := h.repo.Create(term, userID.(uint)); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "创建词条失败: " + err.Error()})
 		return
 	}
@@ -266,7 +268,7 @@ func (h *TermHandler) BatchCreateTerms(c *gin.Context) {
 			term.ClientID = "row-" + strconv.Itoa(i+1)
 		}
 
-		if term.Key == "" {
+		if term.Key == "" && term.Platforms == nil {
 			validationErrors = append(validationErrors, validationError{term.ClientID, "key", "required", "请填写 Key"})
 		} else if utf8.RuneCountInString(term.Key) > 255 {
 			validationErrors = append(validationErrors, validationError{term.ClientID, "key", "too_long", "Key 不能超过 255 个字符"})
@@ -275,6 +277,9 @@ func (h *TermHandler) BatchCreateTerms(c *gin.Context) {
 			validationErrors = append(validationErrors, validationError{term.ClientID, "module", "too_long", "模块不能超过 100 个字符"})
 		}
 
+		if term.Platforms != nil {
+			continue
+		}
 		identity := term.Module + "\x00" + term.Key
 		if firstClientID, exists := seen[identity]; term.Key != "" && exists {
 			validationErrors = append(validationErrors, validationError{
@@ -305,7 +310,7 @@ func (h *TermHandler) BatchCreateTerms(c *gin.Context) {
 
 	created, err := h.repo.BatchCreate(uint(projectID), req.Terms, userID.(uint))
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 409, "message": "批量创建失败，请检查 Key、模块和项目语言配置后重试"})
+		c.JSON(http.StatusOK, gin.H{"code": 409, "message": "批量创建失败：" + err.Error()})
 		return
 	}
 
@@ -337,6 +342,7 @@ func (h *TermHandler) UpdateTerm(c *gin.Context) {
 	var req struct {
 		Module       string            `json:"module"`
 		Key          string            `json:"key"`
+		PlatformID   uint              `json:"platform_id"`
 		Description  string            `json:"description"`
 		Status       models.TermStatus `json:"status"`
 		Translations map[string]string `json:"translations"`
@@ -349,7 +355,7 @@ func (h *TermHandler) UpdateTerm(c *gin.Context) {
 	userID, _ := c.Get("userID")
 
 	term := &models.Term{
-		ID:          uint(termID),
+		ID: uint(termID), PlatformID: req.PlatformID,
 		ProjectID:   uint(projectID),
 		Module:      req.Module,
 		Key:         req.Key,
@@ -403,6 +409,9 @@ func (h *TermHandler) PublishTerm(c *gin.Context) {
 		return
 	}
 	userID, _ := c.Get("userID")
+	if !h.owned(c, []uint{uint(termID)}) {
+		return
+	}
 	if err := h.repo.Publish(uint(termID), userID.(uint)); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "发布失败: " + err.Error()})
 		return
@@ -460,7 +469,8 @@ func (h *TermHandler) ExportTermsJSON(c *gin.Context) {
 		}
 		return
 	}
-	terms, err := h.repo.TermsForScope(uint(projectID), req.Scope)
+	terms, missing, err := h.repo.TermsForScope(uint(projectID), req.Scope)
+	c.Header("X-Skipped-Keys", strconv.Itoa(missing))
 	if err != nil {
 		log.Printf("JSON export scope failed for project %d: %v", projectID, err)
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "读取导出数据失败"})
@@ -501,7 +511,8 @@ func (h *TermHandler) ExportTermsExcel(c *gin.Context) {
 		}
 		return
 	}
-	terms, err := h.repo.TermsForScope(uint(projectID), req.Scope)
+	terms, missing, err := h.repo.TermsForScope(uint(projectID), req.Scope)
+	c.Header("X-Skipped-Keys", strconv.Itoa(missing))
 	if err != nil {
 		log.Printf("Excel export scope failed for project %d: %v", projectID, err)
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "读取导出数据失败"})
@@ -552,7 +563,8 @@ func (h *TermHandler) CopyTermsJSON(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "复制语言未配置在当前项目中"})
 		return
 	}
-	terms, err := h.repo.TermsForScope(uint(projectID), req.Scope)
+	terms, missing, err := h.repo.TermsForScope(uint(projectID), req.Scope)
+	c.Header("X-Skipped-Keys", strconv.Itoa(missing))
 	if err != nil {
 		log.Printf("copy scope failed for project %d: %v", projectID, err)
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "读取复制数据失败"})
@@ -585,7 +597,7 @@ func (h *TermHandler) CopyTermsJSON(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": 200, "message": "复制内容已生成", "data": gin.H{
 		"content": string(content),
 		"count":   count,
-		"skipped": skipped,
+		"skipped": skipped + missing,
 	}})
 }
 
@@ -604,6 +616,9 @@ func (h *TermHandler) BatchPublishTerms(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 401, "message": "登录状态已失效"})
 		return
 	}
+	if !h.owned(c, req.IDs) {
+		return
+	}
 	if err := h.repo.BatchPublish(req.IDs, userID); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "批量发布失败: " + err.Error()})
 		return
@@ -617,6 +632,9 @@ func (h *TermHandler) DeleteTerm(c *gin.Context) {
 	termID, err := strconv.Atoi(termIDStr)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "无效的词条 ID"})
+		return
+	}
+	if !h.owned(c, []uint{uint(termID)}) {
 		return
 	}
 	if err := h.repo.Delete(uint(termID)); err != nil {
@@ -635,6 +653,9 @@ func (h *TermHandler) BatchDeleteTerms(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "参数错误: " + err.Error()})
 		return
 	}
+	if !h.owned(c, req.IDs) {
+		return
+	}
 	if err := h.repo.BatchDelete(req.IDs); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "批量删除失败: " + err.Error()})
 		return
@@ -644,45 +665,13 @@ func (h *TermHandler) BatchDeleteTerms(c *gin.Context) {
 
 // ImportJSON POST /projects/:id/terms/import-json
 func (h *TermHandler) ImportJSON(c *gin.Context) {
-	projectIDStr := c.Param("id")
-	projectID, err := strconv.Atoi(projectIDStr)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "无效的项目 ID"})
+	var in repository.ImportRequest
+	if err := c.ShouldBindJSON(&in); err != nil {
+		respond(c, nil, err)
 		return
 	}
-
-	var req struct {
-		LanguageCode string                      `json:"language_code" binding:"required"`
-		Data         map[string]string           `json:"data"`
-		Items        []repository.ImportJSONItem `json:"items"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "参数错误: " + err.Error()})
-		return
-	}
-
-	var created, updated int
-	if len(req.Items) > 0 {
-		created, updated, err = h.repo.ImportJSONItems(uint(projectID), req.LanguageCode, req.Items)
-	} else if len(req.Data) > 0 {
-		created, updated, err = h.repo.ImportJSON(uint(projectID), req.LanguageCode, req.Data)
-	} else {
-		c.JSON(http.StatusOK, gin.H{"code": 400, "message": "导入内容不能为空"})
-		return
-	}
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "message": "导入失败: " + err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    200,
-		"message": "导入成功",
-		"data": gin.H{
-			"created": created,
-			"updated": updated,
-		},
-	})
+	data, err := h.repo.Import(project(c), c.MustGet("userID").(uint), in)
+	respond(c, data, err)
 }
 
 // GetProjectLogs GET /projects/:id/logs

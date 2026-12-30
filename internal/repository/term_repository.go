@@ -21,6 +21,8 @@ func NewTermRepository(db *gorm.DB) *TermRepository {
 }
 
 type TermListFilter struct {
+	PlatformID    uint   `json:"platform_id"`
+	MissingKey    bool   `json:"missing_key"`
 	Page          int    `json:"page,omitempty"`
 	PageSize      int    `json:"page_size,omitempty"`
 	Search        string `json:"search,omitempty"`
@@ -85,7 +87,7 @@ func IsValidBulkOperation(operation BulkOperation) bool {
 
 const readyReviewCondition = `
 	terms.status NOT IN (?, ?)
-	AND TRIM(terms.key) <> ''
+	AND EXISTS (SELECT 1 FROM term_platforms ready WHERE ready.term_id=terms.id AND (? = 0 OR ready.platform_id=?) AND TRIM(ready.key)<>'')
 	AND NOT EXISTS (
 		SELECT 1 FROM languages
 		WHERE languages.project_id = terms.project_id
@@ -102,20 +104,32 @@ func termListBaseQuery(db *gorm.DB, projectID uint, filter TermListFilter) *gorm
 	if filter.ExcludeDraft {
 		query = query.Where("terms.status <> ?", models.TermStatusDraft)
 	}
+	refs := db.Model(&models.TermPlatform{}).Select("1").Where("term_platforms.term_id=terms.id")
+	if filter.PlatformID != 0 {
+		refs = refs.Where("platform_id=?", filter.PlatformID)
+	}
+	if filter.MissingKey {
+		refs = refs.Where("key=''")
+	}
+	if filter.Module == "__none__" {
+		refs = refs.Where("term_platforms.module = ''")
+	} else if filter.Module != "" && filter.Module != "all" {
+		refs = refs.Where("term_platforms.module = ?", filter.Module)
+	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		pattern := "%" + strings.ToLower(search) + "%"
-		const metadata = "LOWER(terms.key) LIKE ? OR LOWER(terms.module) LIKE ?"
-		const translation = `EXISTS (SELECT 1 FROM translations t WHERE t.term_id = terms.id AND LOWER(t.content) LIKE ?`
+		const metadata = "LOWER(term_platforms.key) LIKE ? OR LOWER(term_platforms.module) LIKE ?"
+		const translation = "EXISTS (SELECT 1 FROM translations t WHERE t.term_id = terms.id AND LOWER(t.content) LIKE ?"
 		switch {
 		case filter.SearchIn == "all":
-			query = query.Where(metadata+" OR "+translation+")", pattern, pattern, pattern)
+			refs = refs.Where(metadata+" OR "+translation+")", pattern, pattern, pattern)
 		case strings.HasPrefix(filter.SearchIn, "lang:"):
 			query = query.Where(translation+" AND t.language_code = ?)", pattern, strings.TrimPrefix(filter.SearchIn, "lang:"))
 		default:
-			// Preserve the original key/module search for existing clients.
-			query = query.Where(metadata, pattern, pattern)
+			refs = refs.Where(metadata, pattern, pattern)
 		}
 	}
+	query = query.Where("EXISTS (?)", refs)
 	if search := strings.TrimSpace(filter.ChineseSearch); search != "" {
 		pattern := "%" + strings.ToLower(search) + "%"
 		query = query.Where(`EXISTS (
@@ -134,13 +148,8 @@ func termListBaseQuery(db *gorm.DB, projectID uint, filter TermListFilter) *gorm
 			AND LOWER(translations.content) LIKE ?
 		)`, "en", pattern)
 	}
-	if filter.Module == "__none__" {
-		query = query.Where("terms.module = ''")
-	} else if filter.Module != "" && filter.Module != "all" {
-		query = query.Where("terms.module = ?", filter.Module)
-	}
 	if filter.Status == "ready_review" {
-		query = query.Where(readyReviewCondition, models.TermStatusReview, models.TermStatusPublished)
+		query = query.Where(readyReviewCondition, models.TermStatusReview, models.TermStatusPublished, filter.PlatformID, filter.PlatformID)
 	} else if filter.Status != "" && filter.Status != "all" {
 		query = query.Where("terms.status = ?", filter.Status)
 	}
@@ -187,15 +196,18 @@ func (r *TermRepository) ListByProjectPage(projectID uint, filter TermListFilter
 	}
 
 	var modules []string
-	moduleQuery := r.db.Model(&models.Term{}).Where("project_id = ?", projectID)
+	moduleQuery := r.db.Model(&models.TermPlatform{}).Joins("JOIN terms ON terms.id=term_platforms.term_id").Where("terms.project_id=?", projectID)
+	if filter.PlatformID != 0 {
+		moduleQuery = moduleQuery.Where("platform_id=?", filter.PlatformID)
+	}
 	if filter.ExcludeDraft {
 		moduleQuery = moduleQuery.Where("status <> ?", models.TermStatusDraft)
 	}
-	if err := moduleQuery.Distinct("module").Order("module ASC").Pluck("module", &modules).Error; err != nil {
+	if err := moduleQuery.Distinct("term_platforms.module").Order("term_platforms.module ASC").Pluck("term_platforms.module", &modules).Error; err != nil {
 		return nil, err
 	}
 
-	projectFilter := TermListFilter{ExcludeDraft: filter.ExcludeDraft}
+	projectFilter := TermListFilter{PlatformID: filter.PlatformID, ExcludeDraft: filter.ExcludeDraft}
 	projectQuery := termListBaseQuery(r.db, projectID, projectFilter)
 	var projectTotal int64
 	if err := projectQuery.Count(&projectTotal).Error; err != nil {
@@ -207,7 +219,7 @@ func (r *TermRepository) ListByProjectPage(projectID uint, filter TermListFilter
 	}
 	var readyReviewCount int64
 	if err := termListBaseQuery(r.db, projectID, projectFilter).
-		Where(readyReviewCondition, models.TermStatusReview, models.TermStatusPublished).
+		Where(readyReviewCondition, models.TermStatusReview, models.TermStatusPublished, filter.PlatformID, filter.PlatformID).
 		Count(&readyReviewCount).Error; err != nil {
 		return nil, err
 	}
@@ -231,6 +243,9 @@ func (r *TermRepository) ListByProjectPage(projectID uint, filter TermListFilter
 		return nil, err
 	}
 
+	if err := hydrate(r.db, items, filter.PlatformID); err != nil {
+		return nil, err
+	}
 	return &TermListResult{
 		Items:        items,
 		Total:        total,
@@ -254,8 +269,7 @@ func termBulkScopeQuery(db *gorm.DB, projectID uint, scope TermBulkScope) (*gorm
 		if len(scope.IDs) == 0 {
 			return nil, fmt.Errorf("请至少选择一个词条")
 		}
-		query = db.Model(&models.Term{}).
-			Where("terms.project_id = ?", projectID).
+		query = termListBaseQuery(db, projectID, TermListFilter{PlatformID: scope.Filter.PlatformID}).
 			Where("terms.id IN ?", scope.IDs)
 	case "filtered":
 		query = termListBaseQuery(db, projectID, scope.Filter)
@@ -279,6 +293,9 @@ func loadScopedTerms(db *gorm.DB, projectID uint, scope TermBulkScope, lock bool
 	}
 	terms := make([]models.Term, 0)
 	err = query.Preload("Translations").Order("terms.id ASC").Find(&terms).Error
+	if err == nil {
+		err = hydrate(db, terms, scope.Filter.PlatformID)
+	}
 	return terms, err
 }
 
@@ -389,8 +406,20 @@ func (r *TermRepository) PreviewBulk(projectID uint, operation BulkOperation, sc
 
 // TermsForScope resolves an explicit or filtered selection on the server.
 // Callers use this for read-only bulk operations such as export and AI jobs.
-func (r *TermRepository) TermsForScope(projectID uint, scope TermBulkScope) ([]models.Term, error) {
-	return loadScopedTerms(r.db, projectID, scope, false)
+func (r *TermRepository) TermsForScope(projectID uint, scope TermBulkScope) ([]models.Term, int, error) {
+	p, err := target(r.db, projectID, scope.Filter.PlatformID)
+	if err != nil {
+		return nil, 0, err
+	}
+	scope.Filter.PlatformID = p.ID
+	ts, err := loadScopedTerms(r.db, projectID, scope, false)
+	keep := ts[:0]
+	for _, t := range ts {
+		if t.PlatformID == p.ID && t.Key != "" {
+			keep = append(keep, t)
+		}
+	}
+	return keep, len(ts) - len(keep), err
 }
 
 func (r *TermRepository) ProjectLanguages(projectID uint) ([]models.Language, error) {
@@ -409,6 +438,10 @@ func sampleTermKeys(terms []models.Term, limit int) []string {
 }
 
 func (r *TermRepository) ExecuteBulk(projectID uint, userID uint, operation BulkOperation, scope TermBulkScope) (*TermBulkResult, error) {
+	role := roleOf(r.db, userID)
+	if operation == BulkOperationDelete && !technical(role) || operation != BulkOperationDelete && role != "admin" && role != "owner" && role != "productor" {
+		return nil, fmt.Errorf("无权批量操作")
+	}
 	if !IsValidBulkOperation(operation) {
 		return nil, fmt.Errorf("不支持的批量操作")
 	}
@@ -747,20 +780,58 @@ func (r *TermRepository) Dashboard(projectID uint, recentLimit int) (*ProjectDas
 }
 
 // Create inserts a new term along with its initial translations and history log
-func (r *TermRepository) Create(term *models.Term) error {
-	return r.db.Create(term).Error
+func (r *TermRepository) Create(term *models.Term, uid uint) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockProject(tx, term.ProjectID); err != nil {
+			return err
+		}
+		return createLinked(tx, term, uid, roleOf(tx, uid))
+	})
 }
 
 // Update saves changes to a term's metadata, upserts its translations,
 // and auto-computes status based on project language coverage.
 func (r *TermRepository) Update(term *models.Term, translations map[string]string, userID uint, action string) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
-		return r.updateInTx(tx, term, translations, userID, action)
+		return r.updateInTx(tx, term, translations, userID, action, false)
 	})
 }
 
 // updateInTx is the internal logic for updating a single term inside a transaction
-func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations map[string]string, userID uint, action string) error {
+func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations map[string]string, userID uint, action string, importing bool) error {
+	var current []models.Term
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND project_id=?", term.ID, term.ProjectID).Find(&current).Error; err != nil {
+		return err
+	}
+	if len(current) != 1 {
+		return fmt.Errorf("词条不属于当前项目")
+	}
+	if err := hydrate(tx, current, term.PlatformID); err != nil {
+		return err
+	}
+	old := current[0]
+	role := roleOf(tx, userID)
+	if role == "translator" && old.Description != term.Description {
+		return fmt.Errorf("无权修改词条描述")
+	}
+	if term.PlatformID != 0 && term.PlatformID != old.PlatformID {
+		return fmt.Errorf("端关联已变化，请刷新")
+	}
+	if term.Key != old.Key || term.Module != old.Module {
+		if !technical(role) || term.PlatformID == 0 && len(old.Platforms) > 1 {
+			return fmt.Errorf("请指定有权限的端修改 Key")
+		}
+		links := append([]models.TermPlatform{}, old.Platforms...)
+		for i, l := range links {
+			if l.PlatformID == old.PlatformID {
+				links[i].Key = term.Key
+				links[i].Module = term.Module
+			}
+		}
+		if err := replaceLinks(tx, old, links, userID, role, "修改模块 / Key"); err != nil {
+			return err
+		}
+	}
 	// 1. Fetch existing translations to detect what actually changed
 	var existing []models.Translation
 	if err := tx.Where("term_id = ?", term.ID).Find(&existing).Error; err != nil {
@@ -775,7 +846,7 @@ func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations
 	// 2. Build list of translations that are new or updated
 	var transList []models.Translation
 	for langCode, content := range translations {
-		if existingContent, exists := existingMap[langCode]; !exists || existingContent != content {
+		if existingMap[langCode] != content {
 			transList = append(transList, models.Translation{
 				TermID:       term.ID,
 				LanguageCode: langCode,
@@ -785,6 +856,9 @@ func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations
 	}
 
 	// 3. Batch Upsert translations ONLY if there's an actual change
+	if len(transList) > 0 && role == "developer" && !importing {
+		return fmt.Errorf("无权修改译文")
+	}
 	if len(transList) > 0 {
 		if err := tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "term_id"}, {Name: "language_code"}},
@@ -796,7 +870,7 @@ func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations
 
 	// 2. Auto-compute status based on project language coverage
 	//    (skip if caller explicitly set "published" — that is handled by Publish endpoint)
-	if term.Status != models.TermStatusPublished {
+	if old.Status != models.TermStatusPublished {
 		// Fetch all languages configured for this project
 		var projectLangs []models.Language
 		if err := tx.Where("project_id = ?", term.ProjectID).Find(&projectLangs).Error; err != nil {
@@ -835,8 +909,6 @@ func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations
 
 	// 3. Update term metadata only (avoid overwriting created_at with zero value)
 	if err := tx.Model(&models.Term{}).Where("id = ?", term.ID).Updates(map[string]interface{}{
-		"module":      term.Module,
-		"key":         term.Key,
 		"description": term.Description,
 		"status":      term.Status,
 	}).Error; err != nil {
@@ -854,6 +926,7 @@ func (r *TermRepository) updateInTx(tx *gorm.DB, term *models.Term, translations
 
 // BatchUpdate saves changes to multiple terms at once.
 type BatchUpdateTerm struct {
+	PlatformID   uint `json:"platform_id"`
 	ID           uint
 	ProjectID    uint
 	Module       string
@@ -866,11 +939,12 @@ type BatchUpdateTerm struct {
 // BatchCreateTerm is one row in a batch-create request. ClientID is echoed back
 // so the frontend can match persisted rows with its preview rows.
 type BatchCreateTerm struct {
-	ClientID     string            `json:"clientId"`
-	Module       string            `json:"module"`
-	Key          string            `json:"key"`
-	Description  string            `json:"description"`
-	Translations map[string]string `json:"translations"`
+	Platforms    []models.TermPlatform `json:"platforms"`
+	ClientID     string                `json:"clientId"`
+	Module       string                `json:"module"`
+	Key          string                `json:"key"`
+	Description  string                `json:"description"`
+	Translations map[string]string     `json:"translations"`
 }
 
 type BatchCreatedTerm struct {
@@ -912,6 +986,10 @@ func (r *TermRepository) BatchCreate(projectID uint, createData []BatchCreateTer
 			allowedLanguages[lang.Code] = true
 		}
 
+		if err := lockProject(tx, projectID); err != nil {
+			return err
+		}
+		role := roleOf(tx, userID)
 		for _, data := range createData {
 			translations := make([]models.Translation, 0, len(data.Translations))
 			filledLanguages := make(map[string]bool, len(data.Translations))
@@ -939,7 +1017,8 @@ func (r *TermRepository) BatchCreate(projectID uint, createData []BatchCreateTer
 				Translations: translations,
 			}
 
-			if err := tx.Create(&term).Error; err != nil {
+			term.Platforms = data.Platforms
+			if err := createLinked(tx, &term, userID, role); err != nil {
 				return err
 			}
 			created = append(created, BatchCreatedTerm{ClientID: data.ClientID, Term: term})
@@ -963,14 +1042,14 @@ func (r *TermRepository) BatchUpdate(projectID uint, updateData []BatchUpdateTer
 	err := r.db.Transaction(func(tx *gorm.DB) error {
 		for _, data := range updateData {
 			term := &models.Term{
-				ID:          data.ID,
+				ID: data.ID, PlatformID: data.PlatformID,
 				ProjectID:   projectID,
 				Module:      data.Module,
 				Key:         data.Key,
 				Description: data.Description,
 				Status:      data.Status,
 			}
-			if err := r.updateInTx(tx, term, data.Translations, userID, "在批量编辑模式下更新了内容"); err != nil {
+			if err := r.updateInTx(tx, term, data.Translations, userID, "在批量编辑模式下更新了内容", false); err != nil {
 				return err
 			}
 			count++
@@ -1154,79 +1233,10 @@ func (r *TermRepository) BatchDelete(termIDs []uint) error {
 	})
 }
 
-// ImportJSON bulk-upserts terms and translations from a JSON flat map.
-// It returns the count of newly created terms and updated translations.
-func (r *TermRepository) ImportJSON(projectID uint, langCode string, data map[string]string) (created, updated int, err error) {
-	items := make([]ImportJSONItem, 0, len(data))
-	for key, content := range data {
-		items = append(items, ImportJSONItem{
-			Key:     key,
-			Content: content,
-		})
-	}
-	return r.ImportJSONItems(projectID, langCode, items)
-}
-
 type ImportJSONItem struct {
 	Module  string `json:"module"`
 	Key     string `json:"key"`
 	Content string `json:"content"`
-}
-
-// ImportJSONItems bulk-upserts terms and translations from normalized JSON import rows.
-// It supports both flat keys and object imports with module information.
-func (r *TermRepository) ImportJSONItems(projectID uint, langCode string, items []ImportJSONItem) (created, updated int, err error) {
-	err = r.db.Transaction(func(tx *gorm.DB) error {
-		for _, item := range items {
-			key := strings.TrimSpace(item.Key)
-			module := strings.TrimSpace(item.Module)
-			content := item.Content
-			if key == "" || content == "" {
-				continue
-			}
-
-			// 1. Find or create the Term
-			var term models.Term
-			result := tx.Where("project_id = ? AND module = ? AND key = ?", projectID, module, key).First(&term)
-
-			if result.Error != nil {
-				// Term doesn't exist — create it
-				term = models.Term{
-					ProjectID: projectID,
-					Key:       key,
-					Module:    module,
-					Status:    models.TermStatusPending,
-				}
-				if err := tx.Create(&term).Error; err != nil {
-					return err
-				}
-				created++
-			}
-
-			// 2. Upsert the translation for this language
-			var trans models.Translation
-			findResult := tx.Where("term_id = ? AND language_code = ?", term.ID, langCode).First(&trans)
-			if findResult.Error != nil {
-				// Create new translation
-				trans = models.Translation{
-					TermID:       term.ID,
-					LanguageCode: langCode,
-					Content:      content,
-				}
-				if err := tx.Create(&trans).Error; err != nil {
-					return err
-				}
-			} else {
-				// Update existing translation
-				if err := tx.Model(&trans).Update("content", content).Error; err != nil {
-					return err
-				}
-			}
-			updated++
-		}
-		return nil
-	})
-	return
 }
 
 // ProjectLogs returns recent term-level and project-level logs in one timeline.

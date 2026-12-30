@@ -43,3 +43,20 @@ func configurationRole(db *gorm.DB, allowProduct bool) gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+func TermRole(db *gorm.DB, roles ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var user models.User
+		if db.First(&user, c.MustGet("userID").(uint)).Error == nil {
+			if user.Role == "owner" || user.Role == "admin" {
+				return
+			}
+			for _, role := range roles {
+				if role == user.Role {
+					return
+				}
+			}
+		}
+		c.AbortWithStatusJSON(403, gin.H{"code": 403, "message": "当前角色无权操作"})
+	}
+}

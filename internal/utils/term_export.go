@@ -26,11 +26,17 @@ func BuildLanguageJSON(terms []models.Term, languageCode string) ([]byte, error)
 	for _, term := range terms {
 		value := termTranslations(term)[languageCode]
 		if term.Module == "" {
+			if _, exists := root[term.Key]; exists {
+				return nil, fmt.Errorf("全局 Key %q 与模块冲突", term.Key)
+			}
 			root[term.Key] = value
 			continue
 		}
 		module, ok := root[term.Module].(map[string]string)
 		if !ok {
+			if _, exists := root[term.Module]; exists {
+				return nil, fmt.Errorf("模块 %q 与全局 Key 冲突", term.Module)
+			}
 			module = make(map[string]string)
 			root[term.Module] = module
 		}
